@@ -49,6 +49,12 @@ class PartitionParmetis : public PartitionBase<Topo> {
                          const PartitionGraph<Topo>& graph,
                          const PartitionTarget& target,
                          int seed = 1) -> PartitioningResult {
+    // ParMETIS keeps the weights of a vertex apart, as constraints of their own
+    if (!internal::fitsIndexType<idx_t>(
+            graph, false, "ParMETIS", "build METIS and ParMETIS with IDXTYPEWIDTH=64")) {
+      return PartitioningResult::ERROR;
+    }
+
     auto comm = graph.comm();
     std::vector<idx_t> vtxdist(graph.vertexDistribution().begin(),
                                graph.vertexDistribution().end());

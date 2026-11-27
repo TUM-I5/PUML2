@@ -59,6 +59,14 @@ class PartitionPtscotch : public PartitionBase<Topo> {
       logWarning() << "The existence of edge weights may make PTSCOTCH very slow.";
     }
 
+    if (!internal::fitsIndexType<SCOTCH_Num>(
+            graph,
+            true,
+            "PT-Scotch",
+            "build it with 64-bit integers (INTSIZE64, int64 in Spack)")) {
+      return PartitioningResult::ERROR;
+    }
+
     auto comm = graph.comm();
 
     std::vector<SCOTCH_Num> adjDisp(graph.adjDisp().begin(), graph.adjDisp().end());
