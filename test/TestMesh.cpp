@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <set>
 #include <type_traits>
 #include <vector>
@@ -90,6 +91,71 @@ TEST(Mesh, UpwardListsAreSortedAndFreeOfDuplicates) {
     EXPECT_TRUE(std::is_sorted(faces.begin(), faces.end()));
     EXPECT_EQ(std::set<PUML::LocalId>(faces.begin(), faces.end()).size(), faces.size());
   }
+}
+
+/// The lists from the vertices and the edges upwards, against what the cells
+/// say: the vertices they name, and the edges and faces between those.
+template <PUML::TopoType Topo>
+void expectUpwardListsOfTheCells(const PUML::PUML<Topo>& puml) {
+  using Ids = std::set<PUML::LocalId>;
+  const auto cellsAt = [&](const auto& element) {
+    std::vector<PUML::LocalId> cells;
+    PUML::Upward::cells(puml, element, cells);
+    return Ids(cells.begin(), cells.end());
+  };
+
+  std::vector<Ids> cellsOfVertex(puml.vertices().size());
+  std::map<Ids, Ids> facesOfEdge;
+  std::map<Ids, Ids> cellsOfEdge;
+  for (PUML::LocalId cellId = 0; cellId < puml.cells().size(); ++cellId) {
+    const auto& cell = puml.cells()[cellId];
+    const auto vertices = PUML::Downward::vertices(puml, cell);
+    const auto faces = PUML::Downward::faces(puml, cell);
+    const auto& shape = PUML::internal::shapeOf(cell.type());
+    for (std::size_t v = 0; v < shape.vertexCount; ++v) {
+      cellsOfVertex[vertices[v]].insert(cellId);
+    }
+    for (std::size_t e = 0; e < shape.edgeCount; ++e) {
+      const Ids edge{vertices[shape.edgeVertices[e][0]], vertices[shape.edgeVertices[e][1]]};
+      cellsOfEdge[edge].insert(cellId);
+      for (const auto side : shape.edgeFaces[e]) {
+        facesOfEdge[edge].insert(faces[side]);
+      }
+    }
+  }
+
+  std::vector<Ids> verticesOfEdge(puml.edges().size());
+  for (PUML::LocalId vertexId = 0; vertexId < puml.vertices().size(); ++vertexId) {
+    const auto& vertex = puml.vertices()[vertexId];
+    EXPECT_EQ(cellsAt(vertex), cellsOfVertex[vertexId]);
+    for (const auto edge : PUML::Upward::edges(puml, vertex)) {
+      verticesOfEdge.at(edge).insert(vertexId);
+    }
+  }
+
+  EXPECT_EQ(puml.edges().size(), facesOfEdge.size());
+  for (PUML::LocalId edgeId = 0; edgeId < puml.edges().size(); ++edgeId) {
+    const auto& edge = puml.edges()[edgeId];
+    const auto& vertices = verticesOfEdge[edgeId];
+    EXPECT_EQ(vertices.size(), 2);
+    const auto faces = PUML::Upward::faces(puml, edge);
+    EXPECT_EQ(Ids(faces.begin(), faces.end()), facesOfEdge[vertices]);
+    EXPECT_EQ(cellsAt(edge), cellsOfEdge[vertices]);
+  }
+}
+
+TEST(Mesh, UpwardListsAreThoseOfTheCells) {
+  const auto check = [](auto puml, const auto& mesh) {
+    feed(puml,
+         mesh,
+         evenSplit(mesh.numCells, commRank(), commSize()),
+         evenSplit(mesh.numVertices, commRank(), commSize()));
+    puml.generateMesh();
+    expectUpwardListsOfTheCells(puml);
+  };
+  check(PUML::TETPUML{}, makeCubeMesh(3));
+  check(PUML::HEXPUML{}, makeHexCubeMesh(3));
+  check(PUML::MIXEDPUML{}, makeMixedMesh(3));
 }
 
 /// Every cell reached upwards from an edge has to be a real cell that the edge
