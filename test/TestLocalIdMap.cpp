@@ -73,6 +73,36 @@ TEST(LocalIdMap, PreparedKeysOutliveTheGrowthOfTheTable) {
   }
 }
 
+/// Lists are added and found as their keys one by one would be, also where a
+/// list is not a whole number of the pieces it is taken in.
+TEST(LocalIdMap, TakesListsOfKeys) {
+  using Key = std::array<GlobalId, 3>;
+
+  for (const LocalId count : {0, 1, 31, 32, 33, 5000}) {
+    std::vector<Key> keys;
+    keys.reserve(count + 1);
+    for (LocalId i = 0; i < count; ++i) {
+      keys.push_back({keyOf(i / 2), keyOf(i), PUML::InvalidGlobalId});
+    }
+
+    LocalIdMap<Key> map;
+    EXPECT_EQ(map.findAll(keys), std::vector<LocalId>(count, InvalidLocalId));
+    map.addAll(keys);
+    // a second time, the keys are there already
+    map.addAll(keys);
+    EXPECT_EQ(map.size(), count);
+
+    std::reverse(keys.begin(), keys.end());
+    keys.push_back({keyOf(count), keyOf(0), keyOf(0)});
+    const auto ids = map.findAll(keys);
+    ASSERT_EQ(ids.size(), count + 1);
+    for (LocalId i = 0; i < count; ++i) {
+      EXPECT_EQ(ids[i], count - 1 - i);
+    }
+    EXPECT_EQ(ids.back(), InvalidLocalId);
+  }
+}
+
 TEST(LocalIdMap, ElementsAreFoundByTheirVerticesInAnyOrder) {
   using Vertices = std::array<LocalId, 3>;
 

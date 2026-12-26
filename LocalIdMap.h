@@ -16,6 +16,7 @@
 
 #include "Types.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <vector>
@@ -24,7 +25,7 @@ namespace PUML::internal {
 
 /**
  * Gives local ids to keys, counting up in the order in which the keys arrive.
- * A key is a global id, or a list of local ids.
+ * A key is an id, or a list of ids.
  *
  * The entries sit in one open-addressed table rather than in nodes of their
  * own, so growing the map costs a handful of allocations instead of one per
@@ -79,6 +80,19 @@ class LocalIdMap {
 
   [[nodiscard]] auto find(const T& key) const -> LocalId { return find(Prepared{key, hash(key)}); }
 
+  /** Adds the keys of a list. */
+  void addAll(const std::vector<T>& keys) {
+    reserve(m_size + keys.size());
+    forPrepared(keys, [&](Size /*place*/, const Prepared& key) { add(key); });
+  }
+
+  /** The ids of the keys of a list, each as find() gives it. */
+  [[nodiscard]] auto findAll(const std::vector<T>& keys) const -> std::vector<LocalId> {
+    std::vector<LocalId> ids(keys.size());
+    forPrepared(keys, [&](Size place, const Prepared& key) { ids[place] = find(key); });
+    return ids;
+  }
+
   [[nodiscard]] auto size() const -> Size { return m_size; }
 
   void clear() {
@@ -114,13 +128,29 @@ class LocalIdMap {
 
   static auto hash(GlobalId id) -> Size { return mix(0, id); }
 
-  template <std::size_t N>
-  static auto hash(const std::array<LocalId, N>& ids) -> Size {
+  template <typename Id, std::size_t N>
+  static auto hash(const std::array<Id, N>& ids) -> Size {
     Size h = 0;
     for (const auto id : ids) {
       h = mix(h, id);
     }
     return h;
+  }
+
+  /** Hands the keys of a list to a function one by one, prepared some keys ahead. */
+  template <typename F>
+  void forPrepared(const std::vector<T>& keys, const F& use) const {
+    constexpr Size KeysAtOnce = 32;
+    std::array<Prepared, KeysAtOnce> prepared{};
+    for (Size first = 0; first < keys.size(); first += KeysAtOnce) {
+      const Size count = std::min(KeysAtOnce, keys.size() - first);
+      for (Size i = 0; i < count; ++i) {
+        prepared[i] = prepare(keys[first + i]);
+      }
+      for (Size i = 0; i < count; ++i) {
+        use(first + i, prepared[i]);
+      }
+    }
   }
 
   static void fetch([[maybe_unused]] const Slot& slot) {
