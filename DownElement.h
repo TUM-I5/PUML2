@@ -24,20 +24,20 @@
 namespace PUML::internal {
 
 /**
-  A simple selection sort implementation for a fixed array size.
-  std::sort had thrown strange errors in some contexts otherwise.
-  Also, we only sort _very_ small arrays here (N < 10 in all cases).
+ * Sorts an array of a fixed, very small size (N < 10 in all cases).
+ *
+ * Every two entries are compared and put in order, without a branch: the order
+ * they come in is as good as random, so that a processor could not foresee it.
  */
 template <typename T, std::size_t N>
-constexpr void selectionSort(T* data) {
+constexpr void exchangeSort(T* data) {
   for (std::size_t i = 0; i < N; ++i) {
-    std::size_t currIdx = i;
     for (std::size_t j = i + 1; j < N; ++j) {
-      if (data[currIdx] > data[j]) {
-        currIdx = j;
-      }
+      const T lower = std::min(data[i], data[j]);
+      const T upper = std::max(data[i], data[j]);
+      data[i] = lower;
+      data[j] = upper;
     }
-    std::swap(data[i], data[currIdx]);
   }
 }
 

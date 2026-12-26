@@ -247,28 +247,20 @@ class PUML {
   /** How the cells/vertices are spread over the ranks */
   std::array<std::optional<Distributor>, 2> m_distributor{};
 
-  using g2l_t = std::unordered_map<GlobalId, LocalId>;
-
   /** The list of all local cells */
   std::vector<cell_t> m_cells;
 
   /** The list of all local faces */
   std::vector<face_t> m_faces;
 
-  /** Mapping from global face ids to local face ids */
-  g2l_t m_facesg2l;
-
   /** List of all local edges */
   std::vector<edge_t> m_edges;
-
-  /** Mapping from global edge ids to local edge ids */
-  g2l_t m_edgesg2l;
 
   /** List of all local vertices */
   std::vector<vertex_t> m_vertices;
 
-  /** Mapping from global vertex ids to locl vertex ids */
-  g2l_t m_verticesg2l;
+  /** Mapping from global vertex ids to local vertex ids */
+  internal::LocalIdMap<GlobalId> m_verticesg2l;
 
   /** Maps from local vertex ids to to a local face ids */
   internal::VertexElementMap<internal::Topology<Topo>::facevertices()> m_v2f;
@@ -1121,8 +1113,13 @@ class PUML {
       }
     }
 
-    // Construct to g2l map for the vertices
-    constructG2L(m_vertices, m_verticesg2l);
+    // Construct the g2l map for the vertices
+    m_verticesg2l.clear();
+    m_verticesg2l.reserve(m_vertices.size());
+    for (const auto& vertex : m_vertices) {
+      m_verticesg2l.add(vertex.m_gid);
+    }
+    assert(m_verticesg2l.size() == m_vertices.size());
   }
 
   /**
@@ -1168,13 +1165,29 @@ class PUML {
       // NOLINTNEXTLINE(misc-const-correctness)
       internal::UpwardBuilder edgeUpward;
       internal::UpwardBuilder vertexUpward;
+
+      // Nearly every face has two cells. The number of the edges then follows
+      // from Euler's formula, vertices - edges + faces - cells = constant. The
+      // tables grow if there are more, as in a mixed mesh, of which this counts
+      // all cells as tetrahedra.
+      constexpr Size SidesPerCell =
+          internal::Topology < Topo == MIXED ? TETRAHEDRON : Topo > ::cellfaces();
+      const Size cellCount = m_originalSize[0];
+      const Size faceCount = SidesPerCell * cellCount / 2 + cellCount / 16;
+      m_v2f.reserve(faceCount);
+      m_faces.reserve(faceCount);
       if constexpr (internal::Topology<Topo>::dimension() == 3) {
-        edgeUpward.reserve(2 * internal::Topology<Topo>::celledges() * m_originalSize[0]);
-        vertexUpward.reserve(2 * internal::Topology<Topo>::celledges() * m_originalSize[0]);
+        const Size edgeCount = m_vertices.size() + faceCount - cellCount;
+        m_v2e.reserve(edgeCount);
+        edgeUpward.reserve(internal::Topology<Topo>::faceedges() * faceCount);
+        vertexUpward.reserve(2 * edgeCount);
       } else {
-        vertexUpward.reserve(internal::Topology<Topo>::facevertices() *
-                             internal::Topology<Topo>::cellfaces() * m_originalSize[0]);
+        vertexUpward.reserve(internal::Topology<Topo>::facevertices() * faceCount);
       }
+
+      // The first cell that has a face knows all the edges of it, and the first
+      // one that has an edge both its vertices. The cells that come after it have
+      // nothing to add to these relations.
 
       // A mesh of one kind of cell walks the tables of that kind, known while
       // compiling. A mixed one looks up the kind of every cell; the two paths
@@ -1206,6 +1219,7 @@ class PUML {
 
           // Faces. A face of fewer vertices than the widest kind is padded,
           // and the padding sorts to the end of the key.
+          const auto facesBefore = m_faces.size();
           std::array<LocalId, internal::MaxCellFaces> faces{};
           for (std::size_t j = 0; j < shape.faceCount; ++j) {
             std::array<LocalId, internal::MaxFaceVertices> v{};
@@ -1219,54 +1233,104 @@ class PUML {
           for (std::size_t j = 0; j < shape.edgeCount; ++j) {
             const std::array<LocalId, 2> w{m_cells[i].m_vertices[shape.edgeVertices[j][0]],
                                            m_cells[i].m_vertices[shape.edgeVertices[j][1]]};
+            const auto edgesBefore = m_v2e.size();
             const auto edgeIdx = m_v2e.add(w);
-            edgeUpward.add(edgeIdx, faces[shape.edgeFaces[j][0]]);
-            edgeUpward.add(edgeIdx, faces[shape.edgeFaces[j][1]]);
-            vertexUpward.add(w[0], edgeIdx);
-            vertexUpward.add(w[1], edgeIdx);
+            for (const auto side : shape.edgeFaces[j]) {
+              if (faces[side] >= facesBefore) {
+                edgeUpward.add(edgeIdx, faces[side]);
+              }
+            }
+            if (edgeIdx >= edgesBefore) {
+              vertexUpward.add(w[0], edgeIdx);
+              vertexUpward.add(w[1], edgeIdx);
+            }
           }
         }
       } else {
-        for (std::size_t i = 0; i < m_originalSize[0]; i++) {
-          m_cells[i].m_gid = i + cellOffset;
-          m_cells[i].m_type = internal::cellTypeOf<Topo>();
+        using Shape = internal::Topology<Topo>;
+        constexpr bool HasEdges = Shape::dimension() == 3;
 
-          requireDistinctVertices(
-              m_cells[i].m_gid, originalCells[i].data(), internal::Topology<Topo>::cellvertices());
-          for (std::size_t j = 0; j < internal::Topology<Topo>::cellvertices(); j++) {
-            m_cells[i].m_vertices[j] = localVertexOf(m_cells[i].m_gid, originalCells[i][j]);
+        // The searches of a group of cells are prepared together, so that their
+        // waits for the memory overlap (see LocalIdMap).
+        constexpr Size CellsAtOnce = 32;
+        using VertexKey = typename decltype(m_verticesg2l)::Prepared;
+        using FaceKey = typename decltype(m_v2f)::Key;
+        using EdgeKey = typename decltype(m_v2e)::Key;
+        std::array<std::array<VertexKey, Shape::cellvertices()>, CellsAtOnce> vertexKeys{};
+        std::array<std::array<FaceKey, Shape::cellfaces()>, CellsAtOnce> faceKeys{};
+        // A mesh of two dimensions leaves these untouched, too.
+        // NOLINTNEXTLINE(misc-const-correctness)
+        std::array<std::array<EdgeKey, Shape::celledges()>, CellsAtOnce> edgeKeys{};
+
+        for (Size first = 0; first < cellCount; first += CellsAtOnce) {
+          const Size last = std::min(first + CellsAtOnce, cellCount);
+
+          for (Size i = first; i < last; ++i) {
+            for (std::size_t j = 0; j < Shape::cellvertices(); ++j) {
+              vertexKeys[i - first][j] = m_verticesg2l.prepare(originalCells[i][j]);
+            }
           }
 
-          // Faces
-          std::array<LocalId, internal::Topology<Topo>::facevertices()> v{};
-          std::array<LocalId, internal::Topology<Topo>::cellfaces()> faces{};
-          for (std::size_t j = 0; j < internal::Topology<Topo>::cellfaces(); ++j) {
-            const auto& face = internal::Numbering<Topo>::facevertices()[j];
-            for (std::size_t d = 0; d < internal::Topology<Topo>::facevertices(); ++d) {
-              v[d] = m_cells[i].m_vertices[face[d]];
+          for (Size i = first; i < last; ++i) {
+            auto& cell = m_cells[i];
+            cell.m_gid = i + cellOffset;
+            cell.m_type = internal::cellTypeOf<Topo>();
+
+            requireDistinctVertices(cell.m_gid, originalCells[i].data(), Shape::cellvertices());
+            for (std::size_t j = 0; j < Shape::cellvertices(); ++j) {
+              cell.m_vertices[j] = localVertexOf(cell.m_gid, vertexKeys[i - first][j]);
             }
-            faces[j] = addFace(
-                m_v2f.add(v), static_cast<LocalId>(i), internal::Topology<Topo>::facevertices());
-            if constexpr (internal::Topology<Topo>::dimension() == 2) {
-              for (unsigned int d = 0; d < internal::Topology<Topo>::facevertices(); ++d) {
-                vertexUpward.add(v[d], faces[j]);
+
+            for (std::size_t j = 0; j < Shape::cellfaces(); ++j) {
+              const auto& face = internal::Numbering<Topo>::facevertices()[j];
+              std::array<LocalId, Shape::facevertices()> v{};
+              for (std::size_t d = 0; d < Shape::facevertices(); ++d) {
+                v[d] = cell.m_vertices[face[d]];
+              }
+              faceKeys[i - first][j] = m_v2f.prepare(v);
+            }
+
+            if constexpr (HasEdges) {
+              for (std::size_t j = 0; j < Shape::celledges(); ++j) {
+                const auto& edge = internal::Numbering<Topo>::edgevertices()[j];
+                edgeKeys[i - first][j] =
+                    m_v2e.prepare({cell.m_vertices[edge[0]], cell.m_vertices[edge[1]]});
               }
             }
           }
 
-          // Edges + Vertex upward information
-          if constexpr (internal::Topology<Topo>::dimension() == 3) {
-            std::array<LocalId, 2> w{};
-            for (std::size_t j = 0; j < internal::Topology<Topo>::celledges(); ++j) {
-              const auto& edge = internal::Numbering<Topo>::edgevertices()[j];
-              const auto& edgeadj = internal::Numbering<Topo>::edgefaces()[j];
-              w[0] = m_cells[i].m_vertices[edge[0]];
-              w[1] = m_cells[i].m_vertices[edge[1]];
-              const auto edgeIdx = m_v2e.add(w);
-              edgeUpward.add(edgeIdx, faces[edgeadj[0]]);
-              edgeUpward.add(edgeIdx, faces[edgeadj[1]]);
-              vertexUpward.add(w[0], edgeIdx);
-              vertexUpward.add(w[1], edgeIdx);
+          for (Size i = first; i < last; ++i) {
+            // Faces
+            const auto facesBefore = m_faces.size();
+            std::array<LocalId, Shape::cellfaces()> faces{};
+            for (std::size_t j = 0; j < Shape::cellfaces(); ++j) {
+              const auto& face = faceKeys[i - first][j];
+              faces[j] = addFace(m_v2f.add(face), static_cast<LocalId>(i), Shape::facevertices());
+              if constexpr (!HasEdges) {
+                if (faces[j] >= facesBefore) {
+                  for (const auto vertex : face.key) {
+                    vertexUpward.add(vertex, faces[j]);
+                  }
+                }
+              }
+            }
+
+            // Edges + Vertex upward information
+            if constexpr (HasEdges) {
+              for (std::size_t j = 0; j < Shape::celledges(); ++j) {
+                const auto& edge = edgeKeys[i - first][j];
+                const auto edgesBefore = m_v2e.size();
+                const auto edgeIdx = m_v2e.add(edge);
+                for (const auto side : internal::Numbering<Topo>::edgefaces()[j]) {
+                  if (faces[side] >= facesBefore) {
+                    edgeUpward.add(edgeIdx, faces[side]);
+                  }
+                }
+                if (edgeIdx >= edgesBefore) {
+                  vertexUpward.add(edge.key[0], edgeIdx);
+                  vertexUpward.add(edge.key[1], edgeIdx);
+                }
+              }
             }
           }
         }
@@ -1441,12 +1505,17 @@ class PUML {
    * The local id of a vertex that a cell names. The rank has to hold it, which
    * it does for the vertices of the arrays it passed to distributeVertices.
    */
-  auto localVertexOf(GlobalId cell, GlobalId vertex) const -> LocalId {
+  auto localVertexOf(GlobalId cell, const internal::LocalIdMap<GlobalId>::Prepared& vertex) const
+      -> LocalId {
     const auto local = m_verticesg2l.find(vertex);
-    if (local == m_verticesg2l.end()) {
-      raiseVertexNotHeld(cell, vertex);
+    if (local == InvalidLocalId) {
+      raiseVertexNotHeld(cell, vertex.key);
     }
-    return local->second;
+    return local;
+  }
+
+  auto localVertexOf(GlobalId cell, GlobalId vertex) const -> LocalId {
+    return localVertexOf(cell, m_verticesg2l.prepare(vertex));
   }
 
   /**
@@ -1737,7 +1806,7 @@ class PUML {
     }
 
     for (auto& downData : downward) {
-      internal::selectionSort<GlobalId, N>(downData.data());
+      internal::exchangeSort<GlobalId, N>(downData.data());
     }
 
     // Eliminate false positves
@@ -1936,20 +2005,6 @@ class PUML {
     }
   }
 
-  /**
-   * Constructs the global -> local map for an element array
-   */
-  template <typename TT>
-  static void constructG2L(const std::vector<TT>& elements, g2l_t& g2lMap) {
-    g2lMap.clear();
-
-    unsigned int i = 0;
-    for (auto it = elements.begin(); it != elements.end(); ++it, i++) {
-      assert(g2lMap.find(it->m_gid) == g2lMap.end());
-      g2lMap[it->m_gid] = i;
-    }
-  }
-
   public:
   /**
    * Writes a cell data array of vertex ids to a second array, with the ids of
@@ -1971,13 +2026,13 @@ class PUML {
 
     for (std::size_t i = 0; i < input.size(); ++i) {
       const auto local = m_verticesg2l.find(input[i]);
-      if (local == m_verticesg2l.end()) {
+      if (local == InvalidLocalId) {
         throwError("vertex",
                    input[i],
                    "is not held by this rank; pass the array it comes from to"
                    " distributeVertices");
       }
-      output[i] = local->second;
+      output[i] = local;
     }
     return target;
   }
