@@ -16,117 +16,51 @@
 #define PUML_VERTEXELEMENTMAP_H
 
 #include "DownElement.h"
+#include "LocalIdMap.h"
 #include "Types.h"
-#include <algorithm>
-#include <cstring>
-#include <functional>
-#include <vector>
+#include <array>
 
 namespace PUML::internal {
 
 /**
- * Maps a list of local vertex ids to the local id of the element they define.
- *
- * The entries sit in one open-addressed table rather than in nodes of their
- * own, so growing the map costs a handful of allocations instead of one per
- * element, and a probe stays in cache.
+ * Maps a list of local vertex ids, in any order, to the local id of the element
+ * they define.
  */
 template <unsigned int N>
 class VertexElementMap {
   public:
-  VertexElementMap() = default;
+  using Key = typename LocalIdMap<std::array<LocalId, N>>::Prepared;
+
+  /** The key of the element with these vertices; see LocalIdMap::prepare. */
+  [[nodiscard]] auto prepare(const std::array<LocalId, N>& vertices) const -> Key {
+    return m_ids.prepare(normalize(vertices));
+  }
+
+  auto add(const Key& key) -> LocalId { return m_ids.add(key); }
 
   auto add(const std::array<LocalId, N>& vertices) -> LocalId {
-    const auto key = normalize(vertices);
-
-    if (m_size * 4 >= m_slots.size() * 3) {
-      grow();
-    }
-
-    auto& slot = m_slots[probe(key)];
-    if (slot.id == InvalidLocalId) {
-      slot.key = key;
-      slot.id = static_cast<LocalId>(m_size);
-      ++m_size;
-    }
-    return slot.id;
+    return m_ids.add(normalize(vertices));
   }
 
   [[nodiscard]] auto find(const std::array<LocalId, N>& vertices) const -> LocalId {
-    if (m_slots.empty()) {
-      return InvalidLocalId;
-    }
-    return m_slots[probe(normalize(vertices))].id;
+    return m_ids.find(normalize(vertices));
   }
 
-  [[nodiscard]] auto size() const -> Size { return m_size; }
+  [[nodiscard]] auto size() const -> Size { return m_ids.size(); }
 
-  void clear() {
-    m_slots.clear();
-    m_slots.shrink_to_fit();
-    m_size = 0;
-  }
+  void clear() { m_ids.clear(); }
 
-  /// Announces how many elements are going to be added.
-  void reserve(Size elements) {
-    Size capacity = MinCapacity;
-    while (capacity * 3 < elements * 4) {
-      capacity *= 2;
-    }
-    if (capacity > m_slots.size()) {
-      rehash(capacity);
-    }
-  }
+  /** Announces how many elements are going to be added. */
+  void reserve(Size elements) { m_ids.reserve(elements); }
 
   private:
-  static constexpr Size MinCapacity = 1024;
-
-  struct Slot {
-    std::array<LocalId, N> key{};
-    LocalId id{InvalidLocalId};
-  };
-
   static auto normalize(const std::array<LocalId, N>& vertices) -> std::array<LocalId, N> {
     auto key = vertices;
-    selectionSort<LocalId, N>(key.data());
+    exchangeSort<LocalId, N>(key.data());
     return key;
   }
 
-  static auto hash(const std::array<LocalId, N>& key) -> Size {
-    // Fibonacci hashing over the vertex ids, which are dense and small.
-    Size h = 0;
-    for (unsigned int i = 0; i < N; i++) {
-      h = (h ^ static_cast<Size>(key[i])) * 0x9e3779b97f4a7c15ULL;
-      h ^= h >> 29;
-    }
-    return h;
-  }
-
-  /// The slot holding the key, or the first free slot behind where it would be.
-  [[nodiscard]] auto probe(const std::array<LocalId, N>& key) const -> Size {
-    const Size mask = m_slots.size() - 1;
-    Size at = hash(key) & mask;
-    while (m_slots[at].id != InvalidLocalId && m_slots[at].key != key) {
-      at = (at + 1) & mask;
-    }
-    return at;
-  }
-
-  void grow() { rehash(m_slots.empty() ? MinCapacity : m_slots.size() * 2); }
-
-  void rehash(Size capacity) {
-    std::vector<Slot> old(capacity);
-    old.swap(m_slots);
-
-    for (const auto& slot : old) {
-      if (slot.id != InvalidLocalId) {
-        m_slots[probe(slot.key)] = slot;
-      }
-    }
-  }
-
-  std::vector<Slot> m_slots;
-  Size m_size{0};
+  LocalIdMap<std::array<LocalId, N>> m_ids;
 };
 
 } // namespace PUML::internal

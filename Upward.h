@@ -87,15 +87,16 @@ class Upward {
   static void cells([[maybe_unused]] const PUML<Topo>& puml,
                     const typename PUML<Topo>::vertex_t& vertex,
                     std::vector<LocalId>& lid) {
-    // In three dimensions a vertex knows its edges, and an edge its faces. In
-    // two there are no edges, and a vertex knows its faces directly.
+    // In three dimensions a vertex knows its edges, and an edge its cells by
+    // way of its faces. In two there are no edges, and a vertex knows its faces
+    // directly.
     std::vector<LocalId> intermediateIds;
     merge<false>(intermediateIds, vertex.m_upward);
 
     std::vector<LocalId> cellIds;
     for (const LocalId id : intermediateIds) {
       if constexpr (internal::Topology<Topo>::dimension() == 3) {
-        merge<true>(cellIds, puml.edges()[id].m_upward);
+        cells<Topo, true>(puml, puml.edges()[id], cellIds);
       } else {
         std::array<LocalId, 2> adjacent{};
         cells(puml, puml.faces()[id], adjacent.data());

@@ -247,28 +247,20 @@ class PUML {
   /** How the cells/vertices are spread over the ranks */
   std::array<std::optional<Distributor>, 2> m_distributor{};
 
-  using g2l_t = std::unordered_map<GlobalId, LocalId>;
-
   /** The list of all local cells */
   std::vector<cell_t> m_cells;
 
   /** The list of all local faces */
   std::vector<face_t> m_faces;
 
-  /** Mapping from global face ids to local face ids */
-  g2l_t m_facesg2l;
-
   /** List of all local edges */
   std::vector<edge_t> m_edges;
-
-  /** Mapping from global edge ids to local edge ids */
-  g2l_t m_edgesg2l;
 
   /** List of all local vertices */
   std::vector<vertex_t> m_vertices;
 
-  /** Mapping from global vertex ids to locl vertex ids */
-  g2l_t m_verticesg2l;
+  /** Mapping from global vertex ids to local vertex ids */
+  internal::LocalIdMap<GlobalId> m_verticesg2l;
 
   /** Maps from local vertex ids to to a local face ids */
   internal::VertexElementMap<internal::Topology<Topo>::facevertices()> m_v2f;
@@ -1121,8 +1113,13 @@ class PUML {
       }
     }
 
-    // Construct to g2l map for the vertices
-    constructG2L(m_vertices, m_verticesg2l);
+    // Construct the g2l map for the vertices
+    m_verticesg2l.clear();
+    m_verticesg2l.reserve(m_vertices.size());
+    for (const auto& vertex : m_vertices) {
+      m_verticesg2l.add(vertex.m_gid);
+    }
+    assert(m_verticesg2l.size() == m_vertices.size());
   }
 
   /**
@@ -1168,13 +1165,29 @@ class PUML {
       // NOLINTNEXTLINE(misc-const-correctness)
       internal::UpwardBuilder edgeUpward;
       internal::UpwardBuilder vertexUpward;
+
+      // Nearly every face has two cells. The number of the edges then follows
+      // from Euler's formula, vertices - edges + faces - cells = constant. The
+      // tables grow if there are more, as in a mixed mesh, of which this counts
+      // all cells as tetrahedra.
+      constexpr Size SidesPerCell =
+          internal::Topology < Topo == MIXED ? TETRAHEDRON : Topo > ::cellfaces();
+      const Size cellCount = m_originalSize[0];
+      const Size faceCount = SidesPerCell * cellCount / 2 + cellCount / 16;
+      m_v2f.reserve(faceCount);
+      m_faces.reserve(faceCount);
       if constexpr (internal::Topology<Topo>::dimension() == 3) {
-        edgeUpward.reserve(2 * internal::Topology<Topo>::celledges() * m_originalSize[0]);
-        vertexUpward.reserve(2 * internal::Topology<Topo>::celledges() * m_originalSize[0]);
+        const Size edgeCount = m_vertices.size() + faceCount - cellCount;
+        m_v2e.reserve(edgeCount);
+        edgeUpward.reserve(internal::Topology<Topo>::faceedges() * faceCount);
+        vertexUpward.reserve(2 * edgeCount);
       } else {
-        vertexUpward.reserve(internal::Topology<Topo>::facevertices() *
-                             internal::Topology<Topo>::cellfaces() * m_originalSize[0]);
+        vertexUpward.reserve(internal::Topology<Topo>::facevertices() * faceCount);
       }
+
+      // The first cell that has a face knows all the edges of it, and the first
+      // one that has an edge both its vertices. The cells that come after it have
+      // nothing to add to these relations.
 
       // A mesh of one kind of cell walks the tables of that kind, known while
       // compiling. A mixed one looks up the kind of every cell; the two paths
@@ -1206,6 +1219,7 @@ class PUML {
 
           // Faces. A face of fewer vertices than the widest kind is padded,
           // and the padding sorts to the end of the key.
+          const auto facesBefore = m_faces.size();
           std::array<LocalId, internal::MaxCellFaces> faces{};
           for (std::size_t j = 0; j < shape.faceCount; ++j) {
             std::array<LocalId, internal::MaxFaceVertices> v{};
@@ -1219,54 +1233,104 @@ class PUML {
           for (std::size_t j = 0; j < shape.edgeCount; ++j) {
             const std::array<LocalId, 2> w{m_cells[i].m_vertices[shape.edgeVertices[j][0]],
                                            m_cells[i].m_vertices[shape.edgeVertices[j][1]]};
+            const auto edgesBefore = m_v2e.size();
             const auto edgeIdx = m_v2e.add(w);
-            edgeUpward.add(edgeIdx, faces[shape.edgeFaces[j][0]]);
-            edgeUpward.add(edgeIdx, faces[shape.edgeFaces[j][1]]);
-            vertexUpward.add(w[0], edgeIdx);
-            vertexUpward.add(w[1], edgeIdx);
+            for (const auto side : shape.edgeFaces[j]) {
+              if (faces[side] >= facesBefore) {
+                edgeUpward.add(edgeIdx, faces[side]);
+              }
+            }
+            if (edgeIdx >= edgesBefore) {
+              vertexUpward.add(w[0], edgeIdx);
+              vertexUpward.add(w[1], edgeIdx);
+            }
           }
         }
       } else {
-        for (std::size_t i = 0; i < m_originalSize[0]; i++) {
-          m_cells[i].m_gid = i + cellOffset;
-          m_cells[i].m_type = internal::cellTypeOf<Topo>();
+        using Shape = internal::Topology<Topo>;
+        constexpr bool HasEdges = Shape::dimension() == 3;
 
-          requireDistinctVertices(
-              m_cells[i].m_gid, originalCells[i].data(), internal::Topology<Topo>::cellvertices());
-          for (std::size_t j = 0; j < internal::Topology<Topo>::cellvertices(); j++) {
-            m_cells[i].m_vertices[j] = localVertexOf(m_cells[i].m_gid, originalCells[i][j]);
+        // The searches of a group of cells are prepared together, so that their
+        // waits for the memory overlap (see LocalIdMap).
+        constexpr Size CellsAtOnce = 32;
+        using VertexKey = typename decltype(m_verticesg2l)::Prepared;
+        using FaceKey = typename decltype(m_v2f)::Key;
+        using EdgeKey = typename decltype(m_v2e)::Key;
+        std::array<std::array<VertexKey, Shape::cellvertices()>, CellsAtOnce> vertexKeys{};
+        std::array<std::array<FaceKey, Shape::cellfaces()>, CellsAtOnce> faceKeys{};
+        // A mesh of two dimensions leaves these untouched, too.
+        // NOLINTNEXTLINE(misc-const-correctness)
+        std::array<std::array<EdgeKey, Shape::celledges()>, CellsAtOnce> edgeKeys{};
+
+        for (Size first = 0; first < cellCount; first += CellsAtOnce) {
+          const Size last = std::min(first + CellsAtOnce, cellCount);
+
+          for (Size i = first; i < last; ++i) {
+            for (std::size_t j = 0; j < Shape::cellvertices(); ++j) {
+              vertexKeys[i - first][j] = m_verticesg2l.prepare(originalCells[i][j]);
+            }
           }
 
-          // Faces
-          std::array<LocalId, internal::Topology<Topo>::facevertices()> v{};
-          std::array<LocalId, internal::Topology<Topo>::cellfaces()> faces{};
-          for (std::size_t j = 0; j < internal::Topology<Topo>::cellfaces(); ++j) {
-            const auto& face = internal::Numbering<Topo>::facevertices()[j];
-            for (std::size_t d = 0; d < internal::Topology<Topo>::facevertices(); ++d) {
-              v[d] = m_cells[i].m_vertices[face[d]];
+          for (Size i = first; i < last; ++i) {
+            auto& cell = m_cells[i];
+            cell.m_gid = i + cellOffset;
+            cell.m_type = internal::cellTypeOf<Topo>();
+
+            requireDistinctVertices(cell.m_gid, originalCells[i].data(), Shape::cellvertices());
+            for (std::size_t j = 0; j < Shape::cellvertices(); ++j) {
+              cell.m_vertices[j] = localVertexOf(cell.m_gid, vertexKeys[i - first][j]);
             }
-            faces[j] = addFace(
-                m_v2f.add(v), static_cast<LocalId>(i), internal::Topology<Topo>::facevertices());
-            if constexpr (internal::Topology<Topo>::dimension() == 2) {
-              for (unsigned int d = 0; d < internal::Topology<Topo>::facevertices(); ++d) {
-                vertexUpward.add(v[d], faces[j]);
+
+            for (std::size_t j = 0; j < Shape::cellfaces(); ++j) {
+              const auto& face = internal::Numbering<Topo>::facevertices()[j];
+              std::array<LocalId, Shape::facevertices()> v{};
+              for (std::size_t d = 0; d < Shape::facevertices(); ++d) {
+                v[d] = cell.m_vertices[face[d]];
+              }
+              faceKeys[i - first][j] = m_v2f.prepare(v);
+            }
+
+            if constexpr (HasEdges) {
+              for (std::size_t j = 0; j < Shape::celledges(); ++j) {
+                const auto& edge = internal::Numbering<Topo>::edgevertices()[j];
+                edgeKeys[i - first][j] =
+                    m_v2e.prepare({cell.m_vertices[edge[0]], cell.m_vertices[edge[1]]});
               }
             }
           }
 
-          // Edges + Vertex upward information
-          if constexpr (internal::Topology<Topo>::dimension() == 3) {
-            std::array<LocalId, 2> w{};
-            for (std::size_t j = 0; j < internal::Topology<Topo>::celledges(); ++j) {
-              const auto& edge = internal::Numbering<Topo>::edgevertices()[j];
-              const auto& edgeadj = internal::Numbering<Topo>::edgefaces()[j];
-              w[0] = m_cells[i].m_vertices[edge[0]];
-              w[1] = m_cells[i].m_vertices[edge[1]];
-              const auto edgeIdx = m_v2e.add(w);
-              edgeUpward.add(edgeIdx, faces[edgeadj[0]]);
-              edgeUpward.add(edgeIdx, faces[edgeadj[1]]);
-              vertexUpward.add(w[0], edgeIdx);
-              vertexUpward.add(w[1], edgeIdx);
+          for (Size i = first; i < last; ++i) {
+            // Faces
+            const auto facesBefore = m_faces.size();
+            std::array<LocalId, Shape::cellfaces()> faces{};
+            for (std::size_t j = 0; j < Shape::cellfaces(); ++j) {
+              const auto& face = faceKeys[i - first][j];
+              faces[j] = addFace(m_v2f.add(face), static_cast<LocalId>(i), Shape::facevertices());
+              if constexpr (!HasEdges) {
+                if (faces[j] >= facesBefore) {
+                  for (const auto vertex : face.key) {
+                    vertexUpward.add(vertex, faces[j]);
+                  }
+                }
+              }
+            }
+
+            // Edges + Vertex upward information
+            if constexpr (HasEdges) {
+              for (std::size_t j = 0; j < Shape::celledges(); ++j) {
+                const auto& edge = edgeKeys[i - first][j];
+                const auto edgesBefore = m_v2e.size();
+                const auto edgeIdx = m_v2e.add(edge);
+                for (const auto side : internal::Numbering<Topo>::edgefaces()[j]) {
+                  if (faces[side] >= facesBefore) {
+                    edgeUpward.add(edgeIdx, faces[side]);
+                  }
+                }
+                if (edgeIdx >= edgesBefore) {
+                  vertexUpward.add(edge.key[0], edgeIdx);
+                  vertexUpward.add(edge.key[1], edgeIdx);
+                }
+              }
             }
           }
         }
@@ -1441,12 +1505,17 @@ class PUML {
    * The local id of a vertex that a cell names. The rank has to hold it, which
    * it does for the vertices of the arrays it passed to distributeVertices.
    */
-  auto localVertexOf(GlobalId cell, GlobalId vertex) const -> LocalId {
+  auto localVertexOf(GlobalId cell, const internal::LocalIdMap<GlobalId>::Prepared& vertex) const
+      -> LocalId {
     const auto local = m_verticesg2l.find(vertex);
-    if (local == m_verticesg2l.end()) {
-      raiseVertexNotHeld(cell, vertex);
+    if (local == InvalidLocalId) {
+      raiseVertexNotHeld(cell, vertex.key);
     }
-    return local->second;
+    return local;
+  }
+
+  auto localVertexOf(GlobalId cell, GlobalId vertex) const -> LocalId {
+    return localVertexOf(cell, m_verticesg2l.prepare(vertex));
   }
 
   /**
@@ -1666,8 +1735,28 @@ class PUML {
                causeOfThreeCells(cells));
   }
 
+  /// Keeps the ranks of an ascending list that are in another one as well.
+  template <typename Ranks>
+  static void keepCommon(Ranks& ranks, const Ranks& others) {
+    auto* end = ranks.begin();
+    const auto* other = others.begin();
+    for (const auto rank : ranks) {
+      other = std::find_if(other, others.end(), [&](int candidate) { return candidate >= rank; });
+      if (other != others.end() && *other == rank) {
+        *end = rank;
+        ++end;
+      }
+    }
+    ranks.resize(end - ranks.begin());
+  }
+
   /**
-   * Generates the shared information and global ids from the downward elements
+   * Finds the ranks that share each element, and numbers the elements over all
+   * ranks: the lowest rank of those that have an element gives it its id.
+   *
+   * An element can only be on another rank if everything below it is. This does
+   * not have to mean that the other rank has the element, so it is asked for it,
+   * by the global ids of what is below.
    *
    * @param elements The elements for which the data should be generated
    * @param down The downward elements
@@ -1676,219 +1765,141 @@ class PUML {
   template <typename E, typename D, std::size_t N>
   void generatedSharedAndGID(std::vector<E>& elements, const std::vector<D>& down) {
 #ifdef USE_MPI
-    std::vector<std::array<GlobalId, N>> downward(elements.size());
-
-    MPI_Datatype type = MPI_DATATYPE_NULL;
-    MPI_Type_contiguous(N, MPITypeInfer<GlobalId>::type(), &type);
-    MPI_Type_commit(&type);
-
-    {
-      // Collect all shared ranks for each element and downward gids
-      std::vector<std::array<const internal::SmallVector<int, 4>*, N>> allShared(elements.size());
-      std::vector<std::size_t> downPos(elements.size());
-
-      {
-
-        for (const auto& downElem : down) {
-          for (const auto& upwardElem : downElem.m_upward) {
-            assert(downPos[upwardElem] < N);
-            allShared[upwardElem][downPos[upwardElem]] = &downElem.m_sharedRanks;
-            downward[upwardElem][downPos[upwardElem]] = downElem.m_gid;
-            ++downPos[upwardElem];
-          }
-        }
-      }
-
-      // Create the intersection of the shared ranks and update the elements.
-      // An element is not bounded by N of the ones below it in every kind of
-      // cell -- a triangular face has three edges where a quadrilateral one has
-      // four -- so the count recorded above says how many there are.
-      for (std::size_t i = 0; i < elements.size(); ++i) {
-        assert(downPos[i] >= 2);
-        assert(allShared[i][0] != nullptr);
-        assert(allShared[i][1] != nullptr);
-
-        std::set_intersection(allShared[i][0]->begin(),
-                              allShared[i][0]->end(),
-                              allShared[i][1]->begin(),
-                              allShared[i][1]->end(),
-                              std::back_inserter(elements[i].m_sharedRanks));
-
-        internal::SmallVector<int, 4> buffer;
-        const auto count = std::min<std::size_t>(downPos[i], N);
-        for (std::size_t j = 2; j + 1 <= count && j < N; ++j) {
-          buffer.clear();
-
-          assert(allShared[i][j] != nullptr);
-          std::set_intersection(elements[i].m_sharedRanks.begin(),
-                                elements[i].m_sharedRanks.end(),
-                                allShared[i][j]->begin(),
-                                allShared[i][j]->end(),
-                                std::back_inserter(buffer));
-
-          elements[i].m_sharedRanks.swap(buffer);
-        }
-
-        // The slots that stay unused have to sort behind the real ids.
-        for (std::size_t j = count; j < N; ++j) {
-          downward[i][j] = std::numeric_limits<GlobalId>::max();
-        }
-      }
-    }
-
-    for (auto& downData : downward) {
-      internal::selectionSort<GlobalId, N>(downData.data());
-    }
-
-    // Eliminate false positves
     int rank = 0;
     int procs = 1;
     MPI_Comm_rank(m_comm, &rank);
     MPI_Comm_size(m_comm, &procs);
 
-    std::vector<Size> nShared(procs);
-    for (const auto& element : elements) {
-      for (const auto& rank : element.m_sharedRanks) {
-        ++nShared[rank];
+    // The candidates are the elements with nothing below them that is only here
+    std::vector<LocalId> candidateOf(elements.size());
+    for (const auto& downElem : down) {
+      if (downElem.m_sharedRanks.empty()) {
+        for (const auto element : downElem.m_upward) {
+          candidateOf[element] = InvalidLocalId;
+        }
+      }
+    }
+    std::vector<LocalId> candidates;
+    for (std::size_t i = 0; i < elements.size(); ++i) {
+      if (candidateOf[i] != InvalidLocalId) {
+        candidateOf[i] = static_cast<LocalId>(candidates.size());
+        candidates.push_back(static_cast<LocalId>(i));
       }
     }
 
-    const auto shared = internal::Exchange::ofSendCounts(std::move(nShared), m_comm);
-    const std::size_t totalRecvShared = shared.recvTotal();
-
+    // What is below a candidate, and the ranks that have all of it. A
+    // triangular face has three edges where a quadrilateral one has four; the
+    // place that it leaves free sorts behind the real ids.
+    using Key = std::array<GlobalId, N>;
+    std::vector<Key> keys(candidates.size());
     {
-      std::vector<std::array<GlobalId, N>> recvShared(totalRecvShared);
-
-      {
-        std::vector<std::array<GlobalId, N>> sendShared(shared.sendTotal());
-
-        {
-          std::vector<std::size_t> sharedPos(procs);
-
-          for (std::size_t i = 0; i < elements.size(); ++i) {
-            for (const int rank : elements[i].m_sharedRanks) {
-              assert(sharedPos[rank] < shared.sendCount(rank));
-              sendShared[shared.sendOffset(rank) + sharedPos[rank]] = downward[i];
-              ++sharedPos[rank];
-            }
-          }
+      std::vector<std::uint8_t> keySizes(candidates.size());
+      for (const auto& downElem : down) {
+        if (downElem.m_sharedRanks.empty()) {
+          continue;
         }
-
-        shared.alltoallv(sendShared.data(), recvShared.data(), type, m_comm);
+        for (const auto element : downElem.m_upward) {
+          const auto candidate = candidateOf[element];
+          if (candidate == InvalidLocalId) {
+            continue;
+          }
+          auto& sharedRanks = elements[element].m_sharedRanks;
+          if (keySizes[candidate] == 0) {
+            sharedRanks = downElem.m_sharedRanks;
+          } else {
+            keepCommon(sharedRanks, downElem.m_sharedRanks);
+          }
+          assert(keySizes[candidate] < N);
+          keys[candidate][keySizes[candidate]] = downElem.m_gid;
+          ++keySizes[candidate];
+        }
       }
+      for (std::size_t i = 0; i < keys.size(); ++i) {
+        assert(keySizes[i] >= 2);
+        std::fill(keys[i].begin() + keySizes[i], keys[i].end(), InvalidGlobalId);
+        internal::exchangeSort<GlobalId, N>(keys[i].data());
+      }
+    }
 
-      {
-        std::vector<std::unordered_set<internal::DownElement<N>, internal::DownElementHash<N>>>
-            hashedElements(procs);
+    // Ask these ranks for the candidates. All of them ask each other for the
+    // elements that they have in common.
+    std::vector<Size> requestCounts(procs);
+    for (const auto element : candidates) {
+      for (const auto other : elements[element].m_sharedRanks) {
+        ++requestCounts[other];
+      }
+    }
+    const auto requests = internal::Exchange::ofSendCounts(std::move(requestCounts), m_comm);
 
-        std::size_t k = 0;
-        for (int i = 0; i < procs; i++) {
-          assert(i != rank || shared.recvCount(i) == 0);
-          for (Size j = 0; j < shared.recvCount(i); j++) {
-            assert(k < totalRecvShared);
-            assert(hashedElements[i].find(recvShared[k]) == hashedElements[i].end());
-            hashedElements[i].emplace(recvShared[k]);
-            k++;
-          }
+    std::vector<LocalId> requested(requests.sendTotal());
+    std::vector<Key> requestedKeys(requests.sendTotal());
+    std::vector<Key> receivedKeys(requests.recvTotal());
+    {
+      std::vector<Size> position(procs);
+      for (int i = 0; i < procs; ++i) {
+        position[i] = requests.sendOffset(i);
+      }
+      for (std::size_t i = 0; i < candidates.size(); ++i) {
+        for (const auto other : elements[candidates[i]].m_sharedRanks) {
+          requested[position[other]] = candidates[i];
+          requestedKeys[position[other]] = keys[i];
+          ++position[other];
         }
+      }
+    }
+    MPI_Datatype keyType = MPI_DATATYPE_NULL;
+    MPI_Type_contiguous(N, MPITypeInfer<GlobalId>::type(), &keyType);
+    MPI_Type_commit(&keyType);
+    requests.alltoallv(requestedKeys.data(), receivedKeys.data(), keyType, m_comm);
+    MPI_Type_free(&keyType);
 
-        for (std::size_t i = 0; i < elements.size(); i++) {
-          auto it = elements[i].m_sharedRanks.begin();
-          while (it != elements[i].m_sharedRanks.end()) {
-            if (hashedElements[*it].find(downward[i]) == hashedElements[*it].end()) {
-              it = elements[i].m_sharedRanks.erase(it);
-            } else {
-              ++it;
-            }
-          }
+    // The candidates that the other ranks ask for, where this rank has them
+    internal::LocalIdMap<Key> candidateIds;
+    candidateIds.addAll(keys);
+    assert(candidateIds.size() == candidates.size());
+    const auto received = candidateIds.findAll(receivedKeys);
+
+    // Whoever has an element asks for it, so the ranks that share it are those
+    // that did. They come in ascending order, like the ranks in the list.
+    for (const auto element : candidates) {
+      elements[element].m_sharedRanks.clear();
+    }
+    for (int i = 0; i < procs; ++i) {
+      for (Size j = 0; j < requests.recvCount(i); ++j) {
+        const auto candidate = received[requests.recvOffset(i) + j];
+        if (candidate != InvalidLocalId) {
+          elements[candidates[candidate]].m_sharedRanks.push_back(i);
         }
       }
     }
 
-    // Count owned elements
-    std::size_t owned = 0;
-    for (const auto& element : elements) {
-      if (element.m_sharedRanks.empty() || element.m_sharedRanks[0] > rank) {
-        ++owned;
-      }
-    }
-
-    // Get global id offset
-    GlobalId gidOffset = owned;
-    MPI_Scan(MPI_IN_PLACE, &gidOffset, 1, MPITypeInfer<GlobalId>::type(), MPI_SUM, m_comm);
-    gidOffset -= owned;
-
-    // Set global ids for owned elements and count the number of elements we need to forward
-    std::vector<Size> nSendGid(procs);
-    std::vector<Size> nRecvGid(procs);
+    // Number the elements of which this rank is the lowest
+    const auto isOwn = [&](const E& element) {
+      return element.m_sharedRanks.empty() || element.m_sharedRanks[0] > rank;
+    };
+    const GlobalId owned = std::count_if(elements.begin(), elements.end(), isOwn);
+    GlobalId nextId = owned;
+    MPI_Scan(MPI_IN_PLACE, &nextId, 1, MPITypeInfer<GlobalId>::type(), MPI_SUM, m_comm);
+    nextId -= owned;
     for (auto& element : elements) {
-      if (element.m_sharedRanks.empty() || element.m_sharedRanks[0] > rank) {
-        element.m_gid = gidOffset++;
-
-        for (const auto& rank : element.m_sharedRanks) {
-          nSendGid[rank]++;
-        }
-      } else {
-        element.m_gid = std::numeric_limits<GlobalId>::max();
-
-        if (!element.m_sharedRanks.empty()) {
-          ++nRecvGid[element.m_sharedRanks[0]];
-        }
-      }
+      element.m_gid = isOwn(element) ? nextId++ : InvalidGlobalId;
     }
 
-    // Every rank knows which elements it gets the global id of from which rank
-    const internal::Exchange gids(std::move(nSendGid), std::move(nRecvGid));
-    const std::size_t totalSendGid = gids.sendTotal();
-    const std::size_t totalRecvGid = gids.recvTotal();
-    std::unordered_map<internal::DownElement<N>, GlobalId, internal::DownElementHash<N>> dg2g;
-
-    {
-      std::vector<GlobalId> recvGid(totalRecvGid);
-      std::vector<std::array<GlobalId, N>> recvDGid(totalRecvGid);
-
-      // Collect send data
-      {
-        std::vector<GlobalId> sendGid(totalSendGid);
-        std::vector<std::array<GlobalId, N>> sendDGid(totalSendGid);
-        {
-          std::vector<std::size_t> sendPos(procs);
-
-          for (std::size_t i = 0; i < elements.size(); i++) {
-            if (elements[i].m_sharedRanks.empty() || elements[i].m_sharedRanks[0] > rank) {
-              for (const int rank : elements[i].m_sharedRanks) {
-                assert(sendPos[rank] < gids.sendCount(rank));
-
-                sendGid[gids.sendOffset(rank) + sendPos[rank]] = elements[i].m_gid;
-                sendDGid[gids.sendOffset(rank) + sendPos[rank]] = downward[i];
-                ++sendPos[rank];
-              }
-            }
-          }
-        }
-
-        gids.alltoallv(sendGid.data(), recvGid.data(), MPITypeInfer<GlobalId>::type(), m_comm);
-        gids.alltoallv(sendDGid.data(), recvDGid.data(), type, m_comm);
-      }
-
-      // Create a hash map from the received elements
-      for (std::size_t i = 0; i < totalRecvGid; i++) {
-        dg2g.emplace(recvDGid[i], recvGid[i]);
+    // Answer with these ids, in the order of the requests
+    std::vector<GlobalId> answers(requests.recvTotal(), InvalidGlobalId);
+    for (std::size_t i = 0; i < received.size(); ++i) {
+      if (received[i] != InvalidLocalId) {
+        answers[i] = elements[candidates[received[i]]].m_gid;
       }
     }
-
-    // Assign gids
-    for (std::size_t i = 0; i < elements.size(); i++) {
-      if (!elements[i].m_sharedRanks.empty() && elements[i].m_sharedRanks[0] < rank) {
-        assert(elements[i].m_gid == std::numeric_limits<GlobalId>::max());
-
-        const auto it = dg2g.find(downward[i]);
-        assert(it != dg2g.end());
-
-        elements[i].m_gid = it->second;
+    std::vector<GlobalId> ids(requests.sendTotal());
+    requests.reversed().alltoallv(
+        answers.data(), ids.data(), MPITypeInfer<GlobalId>::type(), m_comm);
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      if (ids[i] != InvalidGlobalId) {
+        elements[requested[i]].m_gid = ids[i];
       }
     }
-    MPI_Type_free(&type);
 #else  // USE_MPI
     static_cast<void>(down);
 
@@ -1936,20 +1947,6 @@ class PUML {
     }
   }
 
-  /**
-   * Constructs the global -> local map for an element array
-   */
-  template <typename TT>
-  static void constructG2L(const std::vector<TT>& elements, g2l_t& g2lMap) {
-    g2lMap.clear();
-
-    unsigned int i = 0;
-    for (auto it = elements.begin(); it != elements.end(); ++it, i++) {
-      assert(g2lMap.find(it->m_gid) == g2lMap.end());
-      g2lMap[it->m_gid] = i;
-    }
-  }
-
   public:
   /**
    * Writes a cell data array of vertex ids to a second array, with the ids of
@@ -1971,13 +1968,13 @@ class PUML {
 
     for (std::size_t i = 0; i < input.size(); ++i) {
       const auto local = m_verticesg2l.find(input[i]);
-      if (local == m_verticesg2l.end()) {
+      if (local == InvalidLocalId) {
         throwError("vertex",
                    input[i],
                    "is not held by this rank; pass the array it comes from to"
                    " distributeVertices");
       }
-      output[i] = local->second;
+      output[i] = local;
     }
     return target;
   }

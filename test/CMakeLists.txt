@@ -17,6 +17,7 @@ FetchContent_MakeAvailable(googletest)
 add_executable(puml-tests
   PumlTestMain.cpp
   TestDistributor.cpp
+  TestLocalIdMap.cpp
   TestTopology.cpp
   TestMesh.cpp
   TestPartition.cpp
